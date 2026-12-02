@@ -181,3 +181,6 @@ a:active,a.pressing,summary.pressing,label.pressing{opacity:.7}
 #stage-world{will-change:transform}
 .picture{contain:paint}
 @media(max-width:650px){.live .dialogue{bottom:0;padding-bottom:calc(12px + env(safe-area-inset-bottom))}}
+
+.sound-gate{position:fixed;left:50%;bottom:max(24px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:60;font:inherit;font-weight:700;font-size:1.05rem;padding:.8em 1.4em;border-radius:999px;border:2px solid #f4d58d;background:rgba(20,14,8,.88);color:#f4d58d;box-shadow:0 6px 24px rgba(0,0,0,.45);cursor:pointer;touch-action:manipulation}
+.sound-gate:active{transform:translateX(-50%) scale(.96)}

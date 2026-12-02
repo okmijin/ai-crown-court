@@ -18,22 +18,22 @@ let pollingId, historyRequest = 0, rejectedPollPass, retryPollAt = 0;
 const isPrivateId = id => /^[0-9a-f]{32}$/.test(id);
 const passPrompt = "请出示法庭通行令以查阅私人案卷。";
 let soundOn = false, soundWanted = false, archive, transition, deliberated = false;
-const SOUND_V='20261127f';
-const soundLevel={type:.14,answer:.16,ask:.18,placard:.18,ruling:.18,gavel:.28,objection:.3,gavel3:.34,gasp:.22,uproar:.24,bed:.85,open:.95,close:.95,pass:.32,fail:.32,hung:.28};
-const soundFile={gavel:'static/gavel.wav',type:'static/type.wav',objection:'static/objection.wav',gavel3:'static/gavel3.mp3',bed:'static/court-bed.mp3',gasp:'static/gasp.mp3',uproar:'static/uproar.mp3',pass:'static/verdict-pass.mp3',fail:'static/verdict-fail.mp3',hung:'static/verdict-hung.mp3',ask:'static/ask-pop.mp3',placard:'static/placard.mp3',ruling:'static/ruling.mp3',answer:'static/answer.mp3',open:'static/court-open.mp3',close:'static/court-close.mp3'};
+const SOUND_V='20261202a';
+const soundLevel={type:.14,answer:.16,ask:.18,placard:.18,ruling:.18,gavel:.28,objection:.3,gavel3:.7,gasp:.22,uproar:.24,bed:1,open:.95,close:.85,counsel:.9,pass:.32,fail:.32,hung:.28};
+const soundFile={gavel:'static/gavel.wav',type:'static/type.wav',objection:'static/objection.wav',gavel3:'static/gavel3.mp3',bed:'static/court-room.mp3',counsel:'static/court-counsel.mp3',gasp:'static/gasp.mp3',uproar:'static/uproar.mp3',pass:'static/verdict-pass.mp3',fail:'static/verdict-fail.mp3',hung:'static/verdict-hung.mp3',ask:'static/ask-pop.mp3',placard:'static/placard.mp3',ruling:'static/ruling.mp3',answer:'static/answer.mp3',open:'static/court-open.mp3',close:'static/court-close.mp3'};
 const sounds={};
 let soundCtx, duckTimer, lastPlacard=0, bedWanted=false, fastForward=false, closePlayed=false, bedTimer=0;
 
 const buffers={};
 /* court-sound-v5 */
 let bedSource, bedGain, decoding;
-const BED_DUCK_RATIO=0.35, OPEN_BED_CROSSFADE_MS=1800;
+const BED_DUCK_RATIO=0.5, OPEN_BED_CROSSFADE_MS=3000;
 let masterGain, courtAnalyser, ctxHooked=false;
 function hookCtx() {
   if (!soundCtx || ctxHooked) return;
   ctxHooked=true;
   soundCtx.addEventListener('statechange',()=>{
-    if (soundCtx.state==='running' && soundOn && bedWanted && !frozen) startBed();
+    if (soundCtx.state==='running' && soundOn && bedWanted && !frozen) {startBed();if(counselOn) pumpCounsel();}
   });
 }
 function ensureMaster() {
@@ -60,7 +60,7 @@ function ensureAudioRunning() {
 }
 function onForeground() {
   if (typeof document!=='undefined' && document.hidden) return;
-  const go=()=>{if (soundOn && bedWanted && !frozen) startBed();};
+  const go=()=>{if (soundOn && bedWanted && !frozen) {startBed();if(counselOn) pumpCounsel();}};
   if (!soundCtx) {go();return;}
   ensureAudioRunning().then(go);
 }
@@ -103,13 +103,22 @@ function loadSound(name) {
   return node;
 }
 function loadAllSounds() {
-  Object.keys(soundFile).forEach(loadSound);
+  Object.keys(soundFile).forEach(name=>{if(name!=='counsel') loadSound(name);});
+}
+/* court-sound-v6: fetch bytes before the first tap so decoding after the tap is instant */
+const soundBytes={};
+function prefetchSounds() {
+  for (const name of ['open','bed','gavel3','close','counsel',...Object.keys(soundFile)]) {
+    if (soundBytes[name]) continue;
+    soundBytes[name]=fetch(soundFile[name]+'?v='+SOUND_V).then(r=>{if(!r.ok) throw new Error(r.status);return r.arrayBuffer();});
+    soundBytes[name].catch(()=>{delete soundBytes[name];});
+  }
 }
 function decodeAll() {
   if (decoding || !soundCtx) return decoding;
   decoding=Promise.all(Object.entries(soundFile).map(([name,file])=>
-    fetch(file+'?v='+SOUND_V).then(r=>r.arrayBuffer())
-      .then(data=>new Promise((ok,no)=>soundCtx.decodeAudioData(data,ok,no)))
+    (soundBytes[name]||fetch(file+'?v='+SOUND_V).then(r=>r.arrayBuffer()))
+      .then(bytes=>bytes.slice(0)).then(data=>new Promise((ok,no)=>soundCtx.decodeAudioData(data,ok,no)))
       .then(buffer=>{buffers[name]=name==='bed'?prepareBedBuffer(buffer):buffer;}).catch(()=>{})));
   return decoding;
 }
@@ -162,13 +171,71 @@ function fadeBed(target, step=.03) {
   };
   requestAnimationFrame(tick);
 }
+const COUNSEL=[{"id":"p1","side":"prosecution","start":0.3,"dur":6.946},{"id":"p2","side":"prosecution","start":7.746,"dur":6.487},{"id":"p3","side":"prosecution","start":14.734,"dur":6.433},{"id":"p4","side":"prosecution","start":21.666,"dur":9.437},{"id":"p5","side":"prosecution","start":31.603,"dur":9.181},{"id":"p6","side":"prosecution","start":41.285,"dur":7.17},{"id":"d1","side":"defense","start":48.955,"dur":10.207},{"id":"d2","side":"defense","start":59.662,"dur":8.764},{"id":"d3","side":"defense","start":68.926,"dur":7.375},{"id":"d4","side":"defense","start":76.8,"dur":9.421},{"id":"d5","side":"defense","start":86.722,"dur":6.858},{"id":"d6","side":"defense","start":94.08,"dur":8.93}];
+let counselOn=false, counselTimer=0, counselNodes=[], counselNext=0, counselSide='prosecution';
+const counselBag={prosecution:[],defense:[]};
+function counselPick(side) {
+  if (!counselBag[side].length) {
+    const all=COUNSEL.filter(c=>c.side===side);
+    for (let i=all.length-1;i>0;i--) {const j=Math.floor(Math.random()*(i+1));[all[i],all[j]]=[all[j],all[i]];}
+    counselBag[side]=all;
+  }
+  return counselBag[side].pop();
+}
+function startCounsel() {
+  // Crown and defence alternate opening speeches under the room until the jury retires.
+  if (frozen) return;
+  if (!counselOn) {counselOn=true;counselSide='prosecution';counselNext=0;}
+  pumpCounsel();
+}
+function pumpCounsel() {
+  clearTimeout(counselTimer);
+  if (!counselOn || !soundOn || frozen || fastForward) return;
+  if (!webAudioReady('counsel')) {counselTimer=setTimeout(pumpCounsel,300);return;}
+  const now=soundCtx.currentTime;
+  const openLeft=openPlaying()?Math.max(0,(openUntil-performance.now())/1000-0.6):0;
+  if (counselNext<now+openLeft) counselNext=now+Math.max(.25,openLeft);
+  while (counselNext<now+24) {
+    const c=counselPick(counselSide);
+    counselSide=counselSide==='prosecution'?'defense':'prosecution';
+    try {
+      const gain=soundCtx.createGain();
+      gain.gain.value=soundLevel.counsel;
+      gain.connect(outputNode());
+      const source=soundCtx.createBufferSource();
+      source.buffer=buffers.counsel;
+      source.connect(gain);
+      source.start(counselNext,c.start,c.dur);
+      const node={source,gain};
+      counselNodes.push(node);
+      source.onended=()=>{counselNodes=counselNodes.filter(item=>item!==node);};
+      window.__courtCounsel=(window.__courtCounsel||[]);window.__courtCounsel.push({id:c.id,at:counselNext});
+    } catch {}
+    counselNext+=c.dur+0.45+Math.random()*0.9;
+  }
+  counselTimer=setTimeout(pumpCounsel,4000);
+}
+function stopCounsel(fadeS=.9) {
+  counselOn=false;
+  clearTimeout(counselTimer);
+  counselNext=0;
+  if (!soundCtx) {counselNodes=[];return;}
+  const now=soundCtx.currentTime;
+  for (const {source,gain} of counselNodes) {
+    try {
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setValueAtTime(gain.gain.value,now);
+      gain.gain.linearRampToValueAtTime(0,now+fadeS);
+      source.stop(now+fadeS+.05);
+    } catch {}
+  }
+  counselNodes=[];
+}
 function startBed() {
   bedWanted=true;
   if (!soundOn || frozen) return;
   if (openPlaying()) {
-    // Keep hall air under the opening so the Court! / All rise! pauses are not silence,
-    // then crossfade up to full bed in the last 1.8 s of the sting.
-    startBedNow(.04, bedDuckLevel());
+    // The opening owns the room (its full silence after 'Court!' must stay silent); the room fades in under the gavels.
     clearTimeout(bedTimer);
     const remain=openUntil-performance.now();
     const wait=Math.max(0, remain-OPEN_BED_CROSSFADE_MS);
@@ -321,6 +388,7 @@ function playClose() {
   if (closePlayed) {stopOpen();stopBed();return;}
   closePlayed=true;
   stopOpen();
+  stopCounsel(.4);
   stopBed();
   if (soundOn) tone('close', true);
 }
@@ -352,6 +420,40 @@ function paintSound() {
   if (!button) return;
   button.textContent=soundOn?t('声音开启','Sound on'):t('声音关闭','Sound off');
   button.setAttribute('aria-pressed',String(soundOn));
+}
+function readSoundPrefRaw() {
+  try {return localStorage.getItem('court-sound');} catch {return null;}
+}
+function soundFromGesture() {
+  // A start tap is a user gesture: turn sound on inside it unless the visitor switched sound off.
+  if (!soundOn && readSoundPrefRaw()!=='off') setSound(true);
+}
+function soundGate(start) {
+  // Direct links load without a gesture. Start straight away when the browser lets audio run;
+  // otherwise hold the court until one tap so the opening is never lost.
+  if (readSoundPrefRaw()==='off' || query.get('freeze') || !(window.AudioContext||window.webkitAudioContext)) return start();
+  warmSoundCtx();
+  if (soundCtx && soundCtx.state==='running') {setSound(true);return start();}
+  const gate=document.createElement('button');
+  gate.type='button';
+  gate.id='sound-gate';
+  gate.className='sound-gate';
+  gate.textContent=t('点按开庭 ▸','Tap to open court ▸');
+  document.body.append(gate);
+  return new Promise((ok,no)=>{
+    let opened=false;
+    const go=event=>{
+      if(opened) return;
+      opened=true;
+      event.preventDefault?.();
+      gate.remove();
+      setSound(true);
+      start().then(ok,no);
+    };
+    // pointerup (touch) and click are both user activations; whichever lands first opens the court.
+    gate.addEventListener('pointerup',go);
+    gate.addEventListener('click',go);
+  });
 }
 function readSoundPref() {
   try {return localStorage.getItem('court-sound')==='on';} catch {return false;}
@@ -406,6 +508,7 @@ function setSound(on) {
     paintSound();
     soundHint(true);
     if (bedWanted) startBed();
+    if (counselOn) pumpCounsel();
     return true;
   }
   soundOn=false;
@@ -413,6 +516,7 @@ function setSound(on) {
   writeSoundPref(false);
   soundHint(false);
   stopOpen();
+  if (counselOn) {stopCounsel(.1);counselOn=true;}
   stopBed();
   Object.values(sounds).forEach(node=>{try{node.pause();node.currentTime=0;}catch{}});
   paintSound();
@@ -498,10 +602,15 @@ async function order(key) {
   stage.state.strike=now+460;
   stage.state.shake=now+330;
   tone(key==='rise'?'open':key==='verdict'?'gavel3':'gavel');
-  if (key==='rise' && !frozen) startBed();
+  if (key==='rise' && !frozen) {startBed();startCounsel();}
   showStamp('order');
   await hold(stage.reduced.matches ? 280 : 540);
   showStamp(null);
+  if (key==='rise') {
+    // Court! - silence - All rise - three gavels: let the ceremony finish before counsel speak.
+    const until=performance.now()+16000;
+    while (openPlaying() && !fastForward && !switching && !frozen && performance.now()<until) await hold(100);
+  }
 }
 function react(text, emotion) {
   const roles = ['judge','defense','prosecution','clerk','dock',...stage.state.seats];
@@ -513,6 +622,7 @@ async function deliberate() {
   if (deliberated) return;
   deliberated=true;
   stage.state.whisper=!frozen ? !stage.reduced.matches : query.get('freeze')==='jury';
+  stopCounsel();
   if (!frozen && !fastForward) startBed();
   actor('clerk',null);
   showSpeech(()=>t('陪审团正在评议…','The jury is deliberating…'));
@@ -799,6 +909,7 @@ async function perform(event) {
     if(!event.preview) record(()=>t(...roles.clerk)+' · '+t(...phases[d.phase]),event,()=>[{text:courtLine(d.text)}]);
     if(!event.preview && ceremony && d.phase==='opening' && previewRiseId===current.id) {
       previewRiseId=null;
+      if(!frozen && !fastForward) {startBed();startCounsel();}
       return;
     }
     if(ceremony) {
@@ -875,6 +986,7 @@ async function perform(event) {
     }
     await type(()=>paragraphs().map(p=>p.text).join('\n'),kind==='opening'?6500:4900,{emotion:d.emotion,cues});
   } else if(kind==='summing') {
+    stopCounsel();
     phase(kind);
     actor('judge','judge');
     record(()=>t(...phases.summing),event,()=>[{text:local(d.speech)}]);
@@ -919,9 +1031,11 @@ async function perform(event) {
   } else if(kind==='verdict') {
     phase('judge');
     actor('judge','judge');
+    stopCounsel(.5);
     await order('verdict');
     if(soundOn && !frozen) await hold(stage.reduced.matches ? 200 : 1260);
     tone(verdictCue());
+    if(soundOn && !frozen) setTimeout(()=>tone('gasp'),900);
     const text=()=>t('本庭宣判 · ','Verdict · ')+finding(current.tally.finding)+'\n'+local(d.sentence);
     record(()=>t(...phases.judge),event,()=>[{text:text()},...(d.recommendation?[
       {text:t(...beats.recommendation)+' · '+d.recommendation+' · '+local(d.recommendation_reason)},
@@ -945,6 +1059,7 @@ async function perform(event) {
     phase('error');
     actor('clerk',null);
     setMotion('error');
+    stopCounsel(.3);
     stopBed();
     tone('ruling');
     showSpeech(()=>errorText(d.text));
@@ -1061,10 +1176,12 @@ async function trialData(id) {
 }
 function replayLink(link,id,freeze) {
   link.href=urlFor(id,freeze);
-  if(!replayOnly || !isPrivateId(id)) return;
+  if(!replayOnly || !(isPrivateId(id) || id==='sample_trial')) return;
   link.addEventListener('click',async event=>{
     if(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
+    if(!freeze) soundFromGesture();
+    scrollTo({top:0});
     try {
       await replay(id,freeze,false,undefined,true);
       history.replaceState(null,'',urlFor(id,freeze));
@@ -1111,8 +1228,11 @@ function showError(value) {
   $('#form-error').hidden=false;
 }
 async function submit(fixture) {
+  soundFromGesture();
   if(replayOnly) {
-    location.href=urlFor('sample_trial');
+    history.replaceState(null,'',urlFor('sample_trial'));
+    scrollTo({top:0});
+    await replay('sample_trial',undefined,false,undefined,true).catch(error=>showError(error.message));
     return;
   }
   const form=$('#case-form'), buttons=form.querySelectorAll('button');
@@ -1227,6 +1347,7 @@ async function lodge(continuation) {
   const language=continuation?.lang==='en'||continuation?.lang==='zh'?continuation.lang:lodgeLanguage || lang;
   const extra=continuation?{parent_case_id:continuation.parent_case_id,round:continuation.round,amendment:continuation.amendment}:{};
   lodging=true;
+  soundFromGesture();
   $('#lodge-case').disabled=true;
   try {
     const case_id=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
@@ -1294,8 +1415,7 @@ async function replay(id,freeze,filed=false,trial,reset=false) {
     deliberated=false;
     fastForward=false;
     closePlayed=false;
-    stopOpen();
-    stopBed();
+    if(!filed) {stopOpen();stopCounsel(.3);stopBed();}
     awaitingAsk=undefined;
     witnessQuestion=null;
     answerPending=null;
@@ -1532,7 +1652,8 @@ if(replayOnly) {
 try {localStorage.setItem('court-language',lang);} catch {}
 stage.refreshTags();
 localize();
-const initial=linkedTrial!==null?replay(linkedTrial,query.get('freeze')):Promise.resolve();
+if (readSoundPrefRaw()!=='off' && (window.AudioContext||window.webkitAudioContext)) prefetchSounds();
+const initial=linkedTrial!==null?soundGate(()=>replay(linkedTrial,query.get('freeze'))):Promise.resolve();
 if(pending) {
   waitingDesk(linkedTrial===null);
   if(!hasCourtAuth()) {
