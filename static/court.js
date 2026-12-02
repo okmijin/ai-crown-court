@@ -11,12 +11,12 @@ const openingRise = {zh:'全体起立 · All rise。开庭。',en:'All rise. Cou
 let current, stream, playing = false, finishFrame, frozen = false;
 let lastSpeech = () => t('法庭已经准备就绪。提交案由，或观看示范。','The court is ready. Submit a case or watch the demo.');
 let activeActor = ['clerk',null,false], phaseName, stampText, session = 'preview', motion = '', problem;
-let pending, lodging = false, lodgeLanguage, switching = false, playbackDone, legacyPass = '';
+let pending, pendingWatch, watching, lodging = false, lodgeLanguage, switching = false, playbackDone;
+let masterSession = '', checkedCode, codeNotice, lodgeRemaining = null;
 const polledEvents = new Set();
 let skipBatch = 0;
-let pollingId, historyRequest = 0, rejectedPollPass, retryPollAt = 0;
+let pollingId, historyRequest = 0;
 const isPrivateId = id => /^[0-9a-f]{32}$/.test(id);
-const passPrompt = "请出示法庭通行令以查阅私人案卷。";
 let soundOn = false, soundWanted = false, archive, transition, deliberated = false;
 const SOUND_V='20261202a';
 const soundLevel={type:.14,answer:.16,ask:.18,placard:.18,ruling:.18,gavel:.28,objection:.3,gavel3:.7,gasp:.22,uproar:.24,bed:1,open:.95,close:.85,counsel:.9,pass:.32,fail:.32,hung:.28};
@@ -1116,63 +1116,106 @@ function watch(id,cursor=0) {
     enqueue({type:name,time:event.timeStamp?new Date().toISOString():null,data:JSON.parse(event.data)});
   });
 }
-function courtPass() {
-  const field=$('#court-pass');
-  if(field?.value) return field.value;
-  return legacyPass || '';
+const normalizeCode=value=>value.toUpperCase().replace(/[ -]/g,'');
+const codeShaped=value=>/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{24}$/.test(normalizeCode(value));
+const weekMs=7*86400000;
+const missingCase='找不到这件案子：可能还没开庭，或已超过 7 天。';
+const slowWaiting='法庭今天可能没开庭，或书记官暂时不在。请收藏这个链接，稍后回来看。';
+const linkWaiting='这件案子可能还没开庭。请收藏这个链接，稍后回来看。';
+
+function stored(key) {
+  try {return localStorage.getItem(key) || '';} catch {return '';}
 }
-function courtSession() {
-  try {return localStorage.getItem('court-session') || '';} catch {return '';}
+function masterPass() {
+  const value=$('#court-pass')?.value.trim() || '';
+  return codeShaped(value)?'':value;
 }
-function hasCourtAuth() {return !!(courtPass() || courtSession());}
+function courtSession() {return masterSession || stored('court-session');}
+function hasCourtAuth() {return !!(courtSession() || masterPass());}
 function clearStoredPass() {
   try {localStorage.removeItem('court-pass');localStorage.removeItem('court-seal-key');} catch {}
 }
 function saveSession(session) {
   if(typeof session!=='string' || !/^[0-9a-f]{48}$/.test(session)) return;
-  legacyPass='';
+  masterSession=session;
   try {
     if($('#remember-pass')?.checked) localStorage.setItem('court-session',session);
     else localStorage.removeItem('court-session');
-    clearStoredPass();
   } catch {}
 }
 function paintPassField() {
-  const field=$('#court-pass');
-  if(!field) return;
-  field.placeholder=courtSession()?t('已在此设备记住，无需再输入','Remembered on this device'):'';
+  $('#court-pass').placeholder=courtSession()?t('已在此设备记住，无需再输入','Remembered on this device'):'';
 }
 function clearSession() {
-  legacyPass='';
-  try {localStorage.removeItem('court-session');clearStoredPass();} catch {}
+  masterSession='';
+  try {localStorage.removeItem('court-session');} catch {}
+}
+function clerkPost(path,body) {
+  return api(CLERK+path,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',
+    body:JSON.stringify(body)});
 }
 async function privateData(path,body) {
-  const pass=courtPass(), session=!pass && courtSession();
-  const payload={...body};
-  if(pass) payload.pass=pass;
-  else if(session) payload.session=session;
-  const result=await api(CLERK+path,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',
-    body:JSON.stringify(payload)});
+  const session=courtSession(), pass=masterPass();
+  const result=await clerkPost(path,{...body,...(session?{session}:pass?{pass}:{})}).catch(error=>{
+    if(path==='/answer' && (session || pass) && ['pass','locked'].includes(error.message)) return clerkPost(path,body);
+    throw error;
+  });
   if(result.session) saveSession(result.session);
   return result;
 }
 async function trialData(id) {
   if(!replayOnly) return api('/api/trials/'+encodeURIComponent(id));
   if(id==='sample_trial') return api('data/sample_trial.json');
-  if(!isPrivateId(id)) throw new Error('找不到该案。');
-  if(!hasCourtAuth()) {
-    $('#court-pass').focus();
-    throw new Error(passPrompt);
+  if(!isPrivateId(id)) throw new Error(missingCase);
+  try {return (await clerkPost('/case',{id})).trial;}
+  catch(error) {
+    if(error.message==='missing') throw new Error(missingCase);
+    throw error;
   }
-  try {
-    return (await privateData('/case',{id})).trial;
-  } catch(error) {
-    if(error.message==='pass' || error.message==='locked') {
-      clearSession();
-      throw new Error(clerkErrors[error.message]);
-    }
-    throw new Error('找不到该案。');
+}
+function myCases() {
+  try {return JSON.parse(stored('court-my-cases'))?.filter(item=>isPrivateId(item?.id)).slice(0,20) || [];}
+  catch {return [];}
+}
+async function deviceHistory() {
+  const trials=await Promise.all(myCases().map(async ({id,charge})=>{
+    const trial=await trialData(id).catch(()=>null);
+    if(!trial) return null;
+    const {created_at:time, mode, tally, state, round}=trial;
+    return {id,time,mode,state,round,summary:trial.case_display || charge,
+      finding:tally?.finding,score:tally?[tally.guilty,tally.acquitted]:null};
+  }));
+  return {trials:trials.filter(Boolean)};
+}
+function paintCodeStatus() {
+  const node=$('#code-status');
+  const {remaining,expires_at,error}=codeNotice || {remaining:lodgeRemaining};
+  node.hidden=!error && remaining==null;
+  if(error) node.textContent=errorText(clerkErrors[error] || '法庭暂时无法响应。');
+  else if(remaining!=null) {
+    const date=expires_at && new Date(expires_at).toLocaleDateString(lang==='zh'?'zh-CN':'en-GB',{timeZone:'Asia/Shanghai'});
+    node.textContent=date?t(`此号码还可立案 ${remaining} 次 · 有效期至 ${date}`,
+      `This code has ${remaining} filings left · valid until ${date}`):
+      t(`此号码还可立案 ${remaining} 次`,`This code has ${remaining} filings left`);
   }
+}
+async function checkCode() {
+  const field=$('#court-pass'), value=normalizeCode(field.value);
+  if(!codeShaped(value) || value===checkedCode) return;
+  checkedCode=value;
+  const notice=await clerkPost('/code',{code:value}).catch(error=>({error:error.message}));
+  if(value!==normalizeCode(field.value) || value!==checkedCode) return;
+  codeNotice=notice;
+  paintCodeStatus();
+}
+function shareCase(id) {
+  const relative=urlFor(id);
+  const link=$('#share-link');
+  link.href=location.origin+location.pathname+relative.slice(2);
+  link.textContent=link.href;
+  $('#case-share').hidden=false;
+  $('#share-feedback').textContent='';
+  return relative;
 }
 function replayLink(link,id,freeze) {
   link.href=urlFor(id,freeze);
@@ -1183,7 +1226,13 @@ function replayLink(link,id,freeze) {
     if(!freeze) soundFromGesture();
     scrollTo({top:0});
     try {
-      await replay(id,freeze,false,undefined,true);
+      if(isPrivateId(id)) await openCase(id,freeze);
+      else {
+        watching=null;
+        $('#lodged-status').hidden=true;
+        $('#case-share').hidden=true;
+        await replay(id,freeze,false,undefined,true);
+      }
       history.replaceState(null,'',urlFor(id,freeze));
     } catch(error) {showError(error.message);}
   });
@@ -1199,9 +1248,9 @@ async function refreshHistory(reload=false) {
       const records=authed ? await privateData('/archive',{}).catch(error=>{
         if(error.message==='pass'||error.message==='locked') clearSession();
         privateUnavailable=true;
-        return {trials:[]};
-      }) : {trials:[]};
-      if(request!==historyRequest || authed!==hasCourtAuth()) return;
+        return deviceHistory();
+      }) : await deviceHistory();
+      if(request!==historyRequest) return;
       archive=[...records.trials.filter(trial=>isPrivateId(trial.id)),
         ...demo.filter(trial=>trial.id==='sample_trial')];
     } else if(!archive || reload) {
@@ -1216,7 +1265,6 @@ async function refreshHistory(reload=false) {
       const meta=element('span',t(...modes[trial.mode])+(trial.round>1?' · '+roundLabel(trial.round):'')+' · '+text,row);
       meta.title=new Date(trial.time).toLocaleString(lang==='zh'?'zh-CN':'en-GB');
     }
-    if(replayOnly && !authed) element('p',errorText(passPrompt),list);
     if(privateUnavailable) element('p',t('暂时无法读取私人案卷。','Could not load the private archive.'),list);
   } catch {
     list.textContent=t('暂时无法读取案卷。','Could not load the archive.');
@@ -1230,6 +1278,9 @@ function showError(value) {
 async function submit(fixture) {
   soundFromGesture();
   if(replayOnly) {
+    watching=null;
+    $('#lodged-status').hidden=true;
+    $('#case-share').hidden=true;
     history.replaceState(null,'',urlFor('sample_trial'));
     scrollTo({top:0});
     await replay('sample_trial',undefined,false,undefined,true).catch(error=>showError(error.message));
@@ -1268,73 +1319,128 @@ async function submit(fixture) {
 function waitingDesk(onStage) {
   const status=$('#lodged-status');
   status.hidden=false;
-  $('#lodge-case').disabled=true;
+  $('#lodge-case').disabled=!!pending;
+  paintWaiting();
   if(!onStage) return;
   session='lodged';
   refreshSession();
   phase('lodged');
   actor('clerk','clerk');
-  showSpeech(lodgedSpeech);
-  type(lodgedSpeech);
+  showSpeech(waitingText);
+  type(waitingText);
   status.scrollIntoView({block:'center',behavior:stage.reduced.matches?'instant':'smooth'});
 }
-function schedulePoll() {
-  setTimeout(pollLodge,3000);
+function waitingText() {
+  if(watching?.slow) return errorText(slowWaiting);
+  return watching && watching.entry!==pending ? errorText(linkWaiting) : lodgedSpeech();
 }
-async function pollLodge() {
-  if(!pending) return;
-  const caseId=pending.case_id, pass=courtPass(), session=courtSession();
-  try {
-    if((!pass && !session) || (pass && rejectedPollPass===pass && Date.now()<retryPollAt)) {
-      schedulePoll();
+function paintWaiting() {
+  const status=$('#lodged-status');
+  status.classList.toggle('slow',!!(watching?.slow || watching?.bareMissing));
+  status.textContent=waitingText();
+}
+function beginWatch(entry,freeze) {
+  watching={entry,freeze,hasEvents:false,slow:false,bareMissing:false};
+  if(entry===pending) pendingWatch=watching;
+  pollingId=undefined;
+  polledEvents.clear();
+  return watching;
+}
+function schedulePoll(watch=watching) {
+  setTimeout(()=>pollLodge(watch),(watch.slow||watch.bareMissing)?60000:3000);
+}
+function clearPending(entry) {
+  if(pending!==entry) return;
+  pending=null;
+  pendingWatch=null;
+  try {localStorage.removeItem('court-pending-case');} catch {}
+  $('#lodge-case').disabled=false;
+}
+async function updateWatched(watch,trial) {
+  if(watching!==watch) {
+    if(pendingWatch===watch) {
+      if(['done','error'].includes(trial?.state)) {
+        clearPending(watch.entry);
+        await refreshHistory(true);
+      } else {
+        watch.hasEvents ||= !!trial?.events?.length;
+        watch.slow=!watch.hasEvents && Date.now()-Date.parse(watch.entry.submittedAt)>=600000;
+        schedulePoll(watch);
+      }
+    }
+    return;
+  }
+  if(trial?.events?.length || trial?.state==='done' || trial?.state==='error') {
+    watch.hasEvents=true;
+    watch.slow=false;
+    watch.bareMissing=false;
+    $('#lodged-status').hidden=true;
+    if(pollingId!==trial.id) {
+      await replay(trial.id,watch.freeze,trial.state==='running' || watch.entry===pending,trial,true);
+      if(watching!==watch) return;
+      pollingId=trial.id;
+      trial.events.forEach(event=>polledEvents.add(event.id));
+    } else if(!frozen) {
+      current.state=trial.state;
+      current.events=trial.events;
+      for(const event of trial.events) {
+        if(polledEvents.has(event.id)) continue;
+        polledEvents.add(event.id);
+        enqueue(event);
+      }
+    }
+    if(trial.state==='done' || trial.state==='error') {
+      clearPending(watch.entry);
+      watching=null;
+      await refreshHistory(true);
       return;
     }
-    const {trial}=await privateData('/case',{id:caseId});
-    if(trial?.events?.length && (trial.id===caseId || trial.case_id===caseId)) {
-      await initial.catch(()=>{});
-      if(pollingId!==trial.id) {
-        polledEvents.clear();
-        await replay(trial.id,undefined,true,trial);
-        trial.events.forEach(event=>polledEvents.add(event.id));
-        history.replaceState(null,'',urlFor(trial.id));
-        pollingId=trial.id;
-      } else if(!frozen) {
-        current.state=trial.state;
-        current.events=trial.events;
-        for(const event of trial.events) {
-          if(polledEvents.has(event.id)) continue;
-          polledEvents.add(event.id);
-          enqueue(event);
-        }
-      }
-      if(trial.state==='done' || trial.state==='error') {
-        pending=null;
-        try {localStorage.removeItem('court-pending-case');} catch {}
-        $('#lodged-status').hidden=true;
-        $('#lodge-case').disabled=false;
-        await refreshHistory(true);
-        return;
-      }
-    }
-  } catch(error) {
-    if(error.message==='pass' || error.message==='locked') {
-      rejectedPollPass=pass;
-      retryPollAt=error.message==='locked' ? Date.now()+15*60*1000 : Infinity;
-      if(!pass) clearSession();
-      showError(clerkErrors[error.message]);
-    }
+  } else if(!watch.hasEvents && Date.now()-Date.parse(watch.entry.submittedAt)>=600000) {
+    watch.slow=true;
+    waitingDesk(false);
   }
-  schedulePoll();
+  schedulePoll(watch);
 }
-const clerkErrors={pass:'法庭通行令不正确。',locked:'通行令错误次数过多，请十五分钟后再试。',config:'书记官尚未就位，请稍后再试。',
-  day_cap:'今日立案名额已满，请明日再试。',forward:'书记官无法联系法庭，请稍后再试。',charge:'请输入 1 至 200 字案由。',background:'案情陈述最多 4000 字。',
+async function pollLodge(watch=watching) {
+  if(!watch || (watching!==watch && pendingWatch!==watch)) return;
+  if(Date.now()-Date.parse(watch.entry.submittedAt)>=weekMs) {
+    clearPending(watch.entry);
+    if(watching===watch) {
+      watching=null;
+      showError(missingCase);
+      $('#lodged-status').hidden=true;
+    }
+    return;
+  }
+  const trial=await trialData(watch.entry.case_id).catch(()=>null);
+  await updateWatched(watch,trial);
+}
+async function openCase(id,freeze,gateSound=false) {
+  const entry=pending?.case_id===id?pending:{case_id:id,submittedAt:new Date().toISOString()};
+  const watch=beginWatch(entry,freeze);
+  shareCase(id);
+  history.replaceState(null,'',urlFor(id,freeze));
+  const trial=await trialData(id).catch(error=>{
+    if(error.message===missingCase) watch.bareMissing=entry!==pending;
+    else showError(error.message);
+    return null;
+  });
+  if(watching!==watch) return;
+  if(!trial?.events?.length && !['done','error'].includes(trial?.state)) waitingDesk(!current);
+  if(gateSound && ['done','error'].includes(trial?.state)) {
+    await soundGate(()=>updateWatched(watch,trial));
+  } else await updateWatched(watch,trial);
+}
+const clerkErrors={pass:'法庭号码或庭主口令不正确。',locked:'号码或口令错误次数过多，请十五分钟后再试。',config:'书记官尚未就位，请稍后再试。',
+  day_cap:'今天的 5 场庭审已排满，请明天再来。',code_expired:'这个法庭号码已过期。',
+  code_used:'这个法庭号码的立案次数已用完。',closed:'庭审已经结束，无法作答。',forward:'书记官无法联系法庭，请稍后再试。',charge:'请输入 1 至 200 字案由。',background:'案情陈述最多 4000 字。',
   rate:'提交过于频繁，请稍后再试。',round:'续审次数已用完，或上一次审理尚未结束。',amendment:'补充案情请写 1 至 1000 字。',answered:'这个问题已经作答。',ask:'找不到该证人问题。',option:'请选择有效选项。',missing:'找不到该案。'};
 async function lodge(continuation) {
   if(lodging) return;
   if(pending) return showError('上一件案子还在审理，请等它结束后再续审。');
   $('#form-error').hidden=true;
   const rawCharge=continuation?continuation.charge:$('#charge').value, rawBackground=continuation?'':$('#background').value,
-    pass=$('#court-pass').value.trim().toLowerCase();
+    pass=$('#court-pass').value.trim();
   if(continuation && privateCase.test(continuation.amendment)) return showError('案由触发隐私门禁。请删除敏感信息后再开庭。');
   const charge=rawCharge.trim(), background=rawBackground.trim();
   if(!charge || [...rawCharge].length>200) return showError('请输入 1 至 200 字案由。');
@@ -1343,7 +1449,7 @@ async function lodge(continuation) {
     return showError('案由触发隐私门禁。请删除敏感信息后再开庭。');
   }
   const savedSession=!pass && courtSession();
-  if(!pass && !savedSession) return showError('请出示法庭通行令。');
+  if(!pass && !savedSession) return showError('请输入法庭号码。');
   const language=continuation?.lang==='en'||continuation?.lang==='zh'?continuation.lang:lodgeLanguage || lang;
   const extra=continuation?{parent_case_id:continuation.parent_case_id,round:continuation.round,amendment:continuation.amendment}:{};
   lodging=true;
@@ -1366,16 +1472,31 @@ async function lodge(continuation) {
         clearSession();
         paintPassField();
         refreshHistory();
-        if(savedSession) return showError('记住的登录已失效，请重新输入法庭通行令。');
+        if(savedSession) return showError('记住的登录已失效，请重新输入法庭号码或庭主口令。');
       }
       return showError(clerkErrors[result.error] || '书记官未能立案，请重试。');
     }
     if(result.session) saveSession(result.session);
-    else clearStoredPass();
-    $('#court-pass').value='';
+    else if(codeShaped(pass)) {
+      try {
+        if($('#remember-pass').checked) localStorage.setItem('court-code',normalizeCode(pass));
+        else localStorage.removeItem('court-code');
+      } catch {}
+    }
+    lodgeRemaining=result.remaining ?? null;
+    codeNotice=null;
+    checkedCode=undefined;
+    $('#court-pass').value=result.session || !$('#remember-pass').checked?'':stored('court-code');
+    paintCodeStatus();
     paintPassField();
     pending={case_id:result.case_id||case_id,submittedAt};
-    try {localStorage.setItem('court-pending-case',JSON.stringify(pending));} catch {}
+    try {
+      localStorage.setItem('court-pending-case',JSON.stringify(pending));
+      localStorage.setItem('court-my-cases',JSON.stringify([{id:pending.case_id,charge:charge.slice(0,80)},
+        ...myCases().filter(item=>item.id!==pending.case_id)].slice(0,20)));
+    } catch {}
+    beginWatch(pending);
+    history.replaceState(null,'',shareCase(pending.case_id));
     waitingDesk(false);
     if(continuation) {
       $('#verdict').hidden=true;
@@ -1386,7 +1507,7 @@ async function lodge(continuation) {
       deliberated=false;
     }
     previewRise({id:pending.case_id,mode:'uk',case:charge,round:continuation?.round,seats:Array.from({length:12},(_,seat)=>seat)},'lodged');
-    if(continuation) {history.replaceState(null,'',urlFor(pending.case_id));scrollTo({top:0});}
+    if(continuation) scrollTo({top:0});
     refreshHistory(true);
     schedulePoll();
   } finally {
@@ -1425,10 +1546,6 @@ async function replay(id,freeze,filed=false,trial,reset=false) {
   stage.state.frozen=frozen;
   const ownFiling=replayOnly && pending && [id,trial.case_id].includes(pending.case_id);
   stageView(trial,frozen?'freeze':filed||ownFiling?'filed':!replayOnly&&trial.state==='running'?'live':'replay');
-  if(ownFiling && !filed) {
-    pollingId=trial.id;
-    trial.events.forEach(event=>polledEvents.add(event.id));
-  }
   if(frozen) {
     const targets={opening:'opening',rebuttal:'rebuttal',jury:'juror',verdict:'verdict'};
     document.body.classList.add('frozen');
@@ -1484,7 +1601,7 @@ function localize() {
     '.brand span:last-child': [t('AI 法庭','The Courtroom')],
     '.petition .eyebrow':[replayOnly?'COURT OFFICE':t('立案','Case intake')],
     'h1':[replayOnly?t('立案','File a Case'):t('提交案由','Submit a case')],
-    '.intro':[replayOnly?t('出示法庭通行令，书记官即受理立案。','Present your court pass and the clerk will lodge the case.'):
+    '.intro':[replayOnly?t('填写案由，向书记官提交立案。','Enter a charge and file it with the clerk.'):
       t('让控辩双方交锋，由陪审团裁决。','Hear both sides and watch the jury decide.')],
     'label[for=case]':[t('案由','Case')],'.field-note span:first-child':[t('请勿写入敏感信息','Keep sensitive information out')],
     '#live-mode legend':[t('审理方式','Trial mode')],
@@ -1494,9 +1611,12 @@ function localize() {
     'label[for=background]':[t('案情陈述','Statement of Case')],
     '#lodge-language':[t('庭审语言','Trial language')],
     '#lodge-case':[t('提交立案','Lodge the Case')],
-    '#pass-label':[t('法庭通行令','Court pass')],
-    '#remember-label':[t('在此设备保持登录（30 天）','Stay signed in on this device (30 days)')],
-    '#lodged-status':[lodgedSpeech()],
+    '#pass-label':[t('法庭号码','Court code')],
+    '#code-help':[t('号码由庭主发放，7 天内可立案 3 次。庭主口令也可填在这里。',
+      'The owner issues court codes. Each code can file 3 trials within 7 days. The owner’s master passphrase also works here.')],
+    '#remember-label':[t('在此设备记住登录凭据','Remember on this device')],
+    '#share-note':[t('收藏这个链接，审完回来就能看（7 天内有效）。','Bookmark this link to come back for the result (kept for 7 days).')],
+    '#share-copy':[t('复制链接','Copy link')],
     '#fixture':[t('观看示范','Watch demo')],
     '#skip':[t('跳过动画 · 直接看判决 ⏭','Skip to the verdict ⏭')],
     '#sound':[soundOn?t('声音开启','Sound on'):t('声音关闭','Sound off')],
@@ -1517,6 +1637,8 @@ function localize() {
   $('.theater').ariaLabel=t('像素法庭','Pixel courtroom');
   $('#stage').ariaLabel=t('英国刑事法院：法官、被告席、控辩双方和十二席陪审团',
     'Crown Court with a judge, dock, barristers and twelve jury seats');
+  paintWaiting();
+  paintCodeStatus();
   $('#transcript').ariaLabel=t('书记员记录','Clerk’s record');
   $('#steps').ariaLabel=t('庭审阶段','Trial phases');
   $('#case').placeholder=t('写下一个想法，以及你打算怎么推进…','Describe an idea and how you plan to pursue it…');
@@ -1631,36 +1753,65 @@ if(replayOnly) {
   document.querySelectorAll('input[name=lodge-lang]').forEach(input=>{
     input.addEventListener('change',()=>{lodgeLanguage=input.value;});
   });
-  try {
-    legacyPass=localStorage.getItem('court-pass') || '';
-    clearStoredPass();
-    $('#remember-pass').checked=true;
-    paintPassField();
-  } catch {legacyPass='';}
-  $('#court-pass').addEventListener('change',()=>{
-    rejectedPollPass=undefined;
-    refreshHistory(true);
-    if(linkedTrial && isPrivateId(linkedTrial) && !current && hasCourtAuth()) {
-      replay(linkedTrial,query.get('freeze'),false,undefined,true).catch(error=>showError(error.message));
+  clearStoredPass();
+  const field=$('#court-pass');
+  const remembered=stored('court-code');
+  if(codeShaped(remembered)) field.value=remembered;
+  $('#remember-pass').checked=!!(field.value || courtSession());
+  paintPassField();
+  field.addEventListener('input',()=>{
+    if(normalizeCode(field.value)!==checkedCode) {
+      checkedCode=undefined;
+      codeNotice=null;
+      lodgeRemaining=null;
+      paintCodeStatus();
+    }
+  });
+  field.addEventListener('blur',checkCode);
+  field.addEventListener('change',()=>{
+    checkCode();
+    if(masterPass()) refreshHistory(true);
+  });
+  $('#remember-pass').addEventListener('change',()=>{
+    if($('#remember-pass').checked) return;
+    try {
+      localStorage.removeItem('court-code');
+      localStorage.removeItem('court-session');
+    } catch {}
+  });
+  $('#share-copy').addEventListener('click',async()=>{
+    const feedback=$('#share-feedback');
+    try {
+      await navigator.clipboard.writeText($('#share-link').href);
+      feedback.textContent=t('已复制','Copied');
+    } catch {
+      feedback.textContent=t('请手动复制链接。','Copy the link manually.');
     }
   });
   try {
-    const saved=JSON.parse(localStorage.getItem('court-pending-case'));
-    if(saved && /^[0-9a-f]{32}$/.test(saved.case_id) && Number.isFinite(Date.parse(saved.submittedAt))) pending=saved;
+    const saved=JSON.parse(stored('court-pending-case'));
+    if(isPrivateId(saved?.case_id) && Date.now()-Date.parse(saved.submittedAt)<weekMs) pending=saved;
+    else localStorage.removeItem('court-pending-case');
   } catch {}
+
 }
 try {localStorage.setItem('court-language',lang);} catch {}
 stage.refreshTags();
 localize();
 if (readSoundPrefRaw()!=='off' && (window.AudioContext||window.webkitAudioContext)) prefetchSounds();
-const initial=linkedTrial!==null?soundGate(()=>replay(linkedTrial,query.get('freeze'))):Promise.resolve();
-if(pending) {
-  waitingDesk(linkedTrial===null);
-  if(!hasCourtAuth()) {
-    $('#court-pass').focus();
-    showError(passPrompt);
+const initial=replayOnly && isPrivateId(linkedTrial) ? openCase(linkedTrial,query.get('freeze'),true) :
+  linkedTrial!==null?soundGate(()=>replay(linkedTrial,query.get('freeze'))):Promise.resolve();
+if(pending && !pendingWatch) {
+  if(watching) {
+    pendingWatch={entry:pending,hasEvents:false,slow:false};
+    $('#lodge-case').disabled=true;
+    schedulePoll(pendingWatch);
+  } else {
+    beginWatch(pending);
+    shareCase(pending.case_id);
+    waitingDesk(linkedTrial===null);
+    schedulePoll();
   }
-  schedulePoll();
 }
 initial.catch(error=>showError(error.message)).finally(()=>{
   requestAnimationFrame(()=>requestAnimationFrame(()=>{window.__courtReady=true;}));
